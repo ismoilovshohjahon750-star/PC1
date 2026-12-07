@@ -1323,10 +1323,48 @@ async function startServer() {
   const server = http.createServer(app);
 
   // Real-time WebSocket stream on /ws and real Windows 10 Pro agent stream on /agent-ws
-  const wss = new WebSocketServer({ noServer: true });
-  const wssAgent = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({
+    noServer: true,
+    perMessageDeflate: false,
+    skipUTF8Validation: true,
+    maxPayload: 32 * 1024 * 1024,
+  });
+  const wssAgent = new WebSocketServer({
+    noServer: true,
+    perMessageDeflate: false,
+    skipUTF8Validation: true,
+    maxPayload: 32 * 1024 * 1024,
+  });
+
+  wss.on('error', (err) => {
+    console.warn('[ws] server error:', err.message);
+  });
+  wssAgent.on('error', (err) => {
+    console.warn('[agent-ws] server error:', err.message);
+  });
+
+  const safeWsSend = (ws: WebSocket, payload: string): boolean => {
+    if (ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      ws.send(payload);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const rawWsDataToString = (raw: unknown): string => {
+    if (typeof raw === 'string') return raw;
+    if (Buffer.isBuffer(raw)) return raw.toString('utf8');
+    if (Array.isArray(raw)) return Buffer.concat(raw as Buffer[]).toString('utf8');
+    if (raw instanceof ArrayBuffer) return Buffer.from(raw).toString('utf8');
+    return String(raw ?? '');
+  };
 
   server.on('upgrade', (request, socket, head) => {
+    socket.on('error', () => {
+      // ignore premature socket reset during upgrade
+    });
     const urlPath = (request.url || '/').split('?')[0];
     if (urlPath === '/ws') {
       const parsed = new URL(request.url || '/', 'http://localhost');
@@ -1367,6 +1405,9 @@ async function startServer() {
   wssAgent.on('connection', (ws) => {
     agentWsAlive.set(ws, true);
     ws.on('pong', () => agentWsAlive.set(ws, true));
+    ws.on('error', (err) => {
+      console.warn('[agent-ws] client error:', err.message);
+    });
     desktopStore.logActivity(
       'system',
       'real_win10_agent',
@@ -1381,9 +1422,7 @@ async function startServer() {
   const broadcastAll = (payloadObj: Record<string, unknown>) => {
     const payload = JSON.stringify(payloadObj);
     for (const client of wss.clients) {
-      if (client.readyState === WebSocket.OPEN) {
-        client.send(payload);
-      }
+      safeWsSend(client, payload);
     }
   };
 
@@ -1391,7 +1430,7 @@ async function startServer() {
     const payload = JSON.stringify(payloadObj);
     for (const client of wss.clients) {
       if (shouldSendToWsClient(client.readyState, client.bufferedAmount, 512 * 1024)) {
-        client.send(payload);
+        safeWsSend(client, payload);
       }
     }
   };
@@ -1452,7 +1491,7 @@ async function startServer() {
     const payload = JSON.stringify({ type: 'linux_audio', ...chunk });
     for (const client of speakerClients) {
       if (shouldSendToWsClient(client.readyState, client.bufferedAmount, 128 * 1024)) {
-        client.send(payload);
+        safeWsSend(client, payload);
       }
     }
   });
@@ -1474,22 +1513,31 @@ async function startServer() {
   wss.on('connection', (ws) => {
     wsAlive.set(ws, true);
     ws.on('pong', () => wsAlive.set(ws, true));
+    ws.on('error', (err) => {
+      console.warn('[ws] client error:', err.message);
+      speakerClients.delete(ws);
+      micClients.delete(ws);
+      syncAudioCounts();
+    });
     desktopStore.setViewerCount(wss.clients.size);
     realLinuxDesktop.setViewerCount(wss.clients.size);
-    ws.send(JSON.stringify({ type: 'state', state: desktopStore.getState() }));
-    ws.send(
+    safeWsSend(ws, JSON.stringify({ type: 'state', state: desktopStore.getState() }));
+    safeWsSend(
+      ws,
       JSON.stringify({
         type: 'real_agent_status',
         status: realWin10Bridge.getStatus(),
       }),
     );
-    ws.send(
+    safeWsSend(
+      ws,
       JSON.stringify({
         type: 'linux_status',
         status: realLinuxDesktop.getStatus(),
       }),
     );
-    ws.send(
+    safeWsSend(
+      ws,
       JSON.stringify({
         type: 'execution_target',
         target: realWin10Bridge.getExecutionTarget(),
@@ -1497,17 +1545,17 @@ async function startServer() {
     );
     const lastFrame = realWin10Bridge.getLatestFrame();
     if (lastFrame) {
-      ws.send(JSON.stringify({ type: 'real_agent_frame', frame: lastFrame }));
+      safeWsSend(ws, JSON.stringify({ type: 'real_agent_frame', frame: lastFrame }));
     }
     const lastLinuxFrame = realLinuxDesktop.getLatestFrame();
     if (lastLinuxFrame) {
-      ws.send(JSON.stringify({ type: 'linux_frame', frame: lastLinuxFrame }));
+      safeWsSend(ws, JSON.stringify({ type: 'linux_frame', frame: lastLinuxFrame }));
     }
 
     ws.on('message', (raw) => {
       void (async () => {
         try {
-          const msg = JSON.parse(String(raw)) as { type: string; [k: string]: unknown };
+          const msg = JSON.parse(rawWsDataToString(raw)) as { type: string; [k: string]: unknown };
           switch (msg.type) {
             case 'user:open_app':
               desktopStore.openApp(

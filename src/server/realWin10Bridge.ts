@@ -103,10 +103,21 @@ class RealWin10Bridge {
     this.emitStatus();
     this.setExecutionTarget('real-win10');
 
+    ws.on('error', () => {
+      // Handled gracefully to prevent unhandled WS errors (e.g. WS_ERR_INVALID_UTF8 / ECONNRESET) from crashing Node
+    });
+
     ws.on('message', (raw) => {
       if (this.agentSocket !== ws) return;
       try {
-        const msg = JSON.parse(String(raw)) as Record<string, unknown>;
+        const text = Buffer.isBuffer(raw)
+          ? raw.toString('utf8')
+          : Array.isArray(raw)
+            ? Buffer.concat(raw).toString('utf8')
+            : raw instanceof ArrayBuffer
+              ? Buffer.from(raw).toString('utf8')
+              : String(raw);
+        const msg = JSON.parse(text) as Record<string, unknown>;
         if (msg.type === 'agent:hello') {
           this.status = {
             ...this.status,
@@ -348,14 +359,20 @@ class RealWin10Bridge {
         reject(new Error(`Timeout waiting for real Windows 10 agent on ${tool}`));
       }, timeoutMs);
       this.pending.set(requestId, { resolve, reject, timer });
-      this.agentSocket!.send(
-        JSON.stringify({
-          type: 'cmd:exec',
-          requestId,
-          tool,
-          args,
-        }),
-      );
+      try {
+        this.agentSocket!.send(
+          JSON.stringify({
+            type: 'cmd:exec',
+            requestId,
+            tool,
+            args,
+          }),
+        );
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(requestId);
+        reject(err instanceof Error ? err : new Error('Failed to send command to Windows agent'));
+      }
     });
   }
 }
